@@ -180,6 +180,57 @@ $("#songForm").onsubmit=async e=>{
   alert("Música adicionada.");
 };
 
+
+/* Importação em lote: apenas acrescenta registros à playlist selecionada. */
+const bulkButton=document.createElement("button");
+bulkButton.type="button";bulkButton.className="btn btn-ghost";
+bulkButton.textContent="Importar músicas em massa";
+$("#newSongBtn").after(bulkButton);
+const bulkBox=document.createElement("div");
+bulkBox.hidden=true;bulkBox.style.marginTop="12px";
+bulkBox.innerHTML='<p>Uma música por linha, no formato Nome | Artista. Sem tons.</p><textarea rows="8" style="width:100%" placeholder="Nome da música | Artista"></textarea><button type="button" class="btn btn-primary">Conferir e importar</button><p role="status" style="white-space:pre-wrap"></p>';
+bulkButton.after(bulkBox);
+const bulkInput=bulkBox.querySelector("textarea"),bulkSave=bulkBox.querySelector("button"),bulkStatus=bulkBox.querySelector("p[role=status]");
+let bulkBusy=false,bulkPlaylist=null;
+const bulkNorm=v=>String(v||"").normalize("NFD").replace(/[\\u0300-\\u036f]/g,"").toLowerCase().replace(/[^a-z0-9]+/g," ").trim();
+const bulkKey=(t,a)=>bulkNorm(t)+"|"+bulkNorm(a);
+bulkButton.onclick=()=>{if(bulkBusy)return;if(bulkPlaylist!==state.selectedPlaylistId){bulkInput.value="";bulkStatus.textContent="";bulkPlaylist=state.selectedPlaylistId;}bulkBox.hidden=!bulkBox.hidden;};
+$("#closeSongsModal").addEventListener("click",()=>{bulkBox.hidden=true;});
+bulkSave.onclick=async()=>{
+ if(bulkBusy||!auth.currentUser||!bulkPlaylist||bulkPlaylist!==state.selectedPlaylistId)return;
+ const lines=bulkInput.value.split(/\r?\n/).map(v=>v.trim()).filter(Boolean);
+ const rows=lines.map(v=>v.split("|").map(x=>x.trim()));
+ if(!rows.length||rows.some(v=>v.length!==2||!v[0]||!v[1]||v.some(x=>x.length>120)))return alert("Informe uma música por linha: Nome | Artista (até 120 caracteres por campo).");
+ const pid=bulkPlaylist,path="playlists/"+pid+"/songs";
+ bulkBusy=true;bulkSave.disabled=true;bulkInput.disabled=true;
+ try{
+  const existing=(await get(ref(db,path))).val()||{};
+  const seen=new Set(Object.values(existing).map(x=>bulkKey(x.title,x.artist)));
+  const pending=[];
+  for(const [title,artist] of rows){const k=bulkKey(title,artist);if(seen.has(k))continue;seen.add(k);pending.push({title,artist});}
+  if(Object.keys(existing).length+pending.length>100)throw new Error("Limite de 100 músicas por playlist. Reduza a lista.");
+  if(!pending.length){bulkStatus.textContent="Nenhuma música nova.";return;}
+  const prepared=[];
+  for(const row of pending){
+   bulkStatus.textContent="Buscando capas: "+(prepared.length+1)+"/"+pending.length;
+   let track;
+   try{const response=await fetch(YOUTUBE_SEARCH_API+"?q="+encodeURIComponent(row.title+" "+row.artist),{signal:AbortSignal.timeout(8000)});const data=await response.json();if(response.ok&&data.success&&Array.isArray(data.tracks))track=data.tracks.find(t=>bulkNorm(t.title)===bulkNorm(row.title)&&bulkNorm(t.artist||t.channelTitle)===bulkNorm(row.artist));}catch(e){}
+   prepared.push({...row,thumbnail:track?.thumbnail||"",source:track?.source||"manual",sourceId:track?.sourceId||"",sourceUrl:track?.youtubeUrl||"",favorite:false,active:true,createdAt:Date.now()});
+  }
+  const missing=prepared.filter(x=>!x.thumbnail).length;
+  bulkStatus.textContent=prepared.map(x=>x.title+" — "+x.artist+(x.thumbnail?"":" (sem capa)")).join("\n");
+  if(!confirm("Importar "+prepared.length+" músicas novas? "+missing+" sem capa confirmada. "+(rows.length-pending.length)+" duplicadas ignoradas."))return;
+  const latest=(await get(ref(db,"playlists/"+pid))).val();
+  if(!latest)throw new Error("Playlist não encontrada.");
+  const current=latest.songs||{},keys=new Set(Object.values(current).map(x=>bulkKey(x.title,x.artist))),ids=new Set(Object.values(current).map(x=>x.sourceId).filter(Boolean)),patch={};
+  for(const x of prepared){const k=bulkKey(x.title,x.artist);if(keys.has(k)||(x.sourceId&&ids.has(x.sourceId)))continue;keys.add(k);if(x.sourceId)ids.add(x.sourceId);patch[push(ref(db,path)).key]=x;}
+  if(Object.keys(current).length+Object.keys(patch).length>100)throw new Error("Limite de 100 músicas atingido.");
+  if(Object.keys(patch).length)await update(ref(db,path),patch);
+  bulkStatus.textContent=Object.keys(patch).length+" músicas adicionadas. Nenhuma música anterior foi removida.";bulkInput.value="";
+ }catch(e){bulkStatus.textContent="Importação não concluída: "+e.message;}
+ finally{bulkBusy=false;bulkSave.disabled=false;bulkInput.disabled=false;}
+};
+
 document.querySelectorAll("[data-hours]").forEach(b=>b.onclick=()=>{
   state.requestHours=Number(b.dataset.hours);document.querySelectorAll("[data-hours]").forEach(x=>x.classList.remove("active"));b.classList.add("active");renderRequests();
 });
