@@ -346,3 +346,83 @@ $("#saveSettings").onclick=async()=>{
 };
 $("#copyLink").onclick=async()=>{await navigator.clipboard.writeText($("#shareLink").value);$("#copyLink").textContent="Copiado!";};
 $("#shareBtn").onclick=async()=>{const url=$("#shareLink").value;if(navigator.share)await navigator.share({title:"Toca Aí • Ailton Souza",url});else{await navigator.clipboard.writeText(url);alert("Link copiado!");}};
+
+
+/* Importação em lote: pesquisa, revisão e gravação apenas de novos itens. */
+const bulkButton=document.createElement("button");
+bulkButton.type="button";bulkButton.className="btn btn-primary";
+bulkButton.textContent="Importar músicas em massa";
+$("#newSongBtn").insertAdjacentElement("afterend",bulkButton);
+const bulkDialog=document.createElement("dialog");
+bulkDialog.style.cssText="width:min(94vw,650px);max-height:85vh;overflow:auto;padding:20px;background:#202020;color:white;border:1px solid #777;border-radius:12px";
+bulkDialog.innerHTML='<h2>Importar músicas em massa</h2><p>Uma música por linha: Título | Artista | Tom (opcional).</p><textarea rows="8" style="width:100%;box-sizing:border-box" placeholder="Chão de Giz | Zé Ramalho | G"></textarea><p data-bulk-status role="status"></p><button type="button" data-bulk-search class="btn btn-primary">Pesquisar capas</button> <button type="button" data-bulk-save class="btn btn-primary" disabled>Salvar selecionadas</button> <button type="button" data-bulk-close class="btn">Fechar</button><div data-bulk-results></div>';
+document.body.append(bulkDialog);
+const bq=s=>bulkDialog.querySelector(s);
+const norm=s=>String(s||"").normalize("NFD").replace(/[\u0300-\u036f]/g,"").toLowerCase().replace(/&/g," e ").replace(/[^a-z0-9]+/g," ").trim();
+const songKey=(title,artist)=>norm(title)+"|"+norm(artist);
+let bulkPlaylist=null,bulkRows=[],bulkBusy=false;
+const bulkStatus=t=>bq("[data-bulk-status]").textContent=t;
+function bulkLock(v){bulkBusy=v;bq("textarea").disabled=v;bq("[data-bulk-search]").disabled=v;bq("[data-bulk-close]").disabled=v;bq("[data-bulk-save]").disabled=v||!bulkRows.length;}
+bulkDialog.addEventListener("cancel",e=>{if(bulkBusy)e.preventDefault();});
+bulkButton.onclick=()=>{if(!auth.currentUser||!state.selectedPlaylistId)return;bulkPlaylist=state.selectedPlaylistId;bulkRows=[];bq("textarea").value="";bq("[data-bulk-results]").replaceChildren();bulkStatus(state.playlists[bulkPlaylist]?.name||"");bulkLock(false);bulkDialog.showModal();};
+bq("[data-bulk-close]").onclick=()=>bulkDialog.close();
+function renderBulk(){
+ const root=bq("[data-bulk-results]");root.replaceChildren();
+ bulkRows.forEach(row=>{
+  const item=document.createElement("div");item.style.cssText="border-top:1px solid #777;padding:12px 0";
+  const check=document.createElement("input");check.type="checkbox";check.checked=!!row.match;
+  row.check=check;
+  const label=document.createElement("label");label.append(check,document.createTextNode(" "+row.title+" — "+row.artist+(row.key?" ("+row.key+")":"")));
+  item.append(label,document.createElement("br"));
+  const select=document.createElement("select");select.style.maxWidth="100%";
+  const options=[null,...row.tracks];options.forEach((t,i)=>{const o=document.createElement("option");o.value=String(i);o.textContent=t?(t.title||"")+" — "+(t.artist||t.channelTitle||""):"Sem capa (cadastro manual)";select.append(o);});
+  select.value=String(row.match?options.indexOf(row.match):0);
+  const img=document.createElement("img");img.width=60;img.alt="";img.style.verticalAlign="middle";
+  const sync=()=>{row.match=options[Number(select.value)];img.hidden=!row.match?.thumbnail;if(row.match?.thumbnail)img.src=row.match.thumbnail;else img.removeAttribute("src");};
+  select.onchange=()=>{sync();check.checked=true;};sync();item.append(select,img);root.append(item);
+ });
+}
+bq("[data-bulk-search]").onclick=async()=>{
+ if(bulkBusy||!auth.currentUser)return;
+ const seen=new Set();bulkRows=[];bq("[data-bulk-results]").replaceChildren();
+ const lines=bq("textarea").value.split(/\r?\n/).map(x=>x.trim()).filter(Boolean);
+ if(!lines.length||lines.length>100)return bulkStatus("Informe de 1 a 100 linhas.");
+ for(const line of lines){const [title,artist,key=""]=line.split("|").map(x=>x.trim());if(!title||!artist)return bulkStatus("Formato inválido: "+line);const k=songKey(title,artist);if(!seen.has(k)){seen.add(k);bulkRows.push({title,artist,key,tracks:[],match:null});}}
+ bulkLock(true);
+ try{
+  for(let i=0;i<bulkRows.length;i++){
+   const row=bulkRows[i];bulkStatus("Pesquisando "+(i+1)+"/"+bulkRows.length+" — "+row.title);
+   try{
+    const response=await fetch(YOUTUBE_SEARCH_API+"?q="+encodeURIComponent(row.title+" "+row.artist),{signal:AbortSignal.timeout(12000)});
+    const data=await response.json();if(!response.ok||!data.success)throw Error("Pesquisa indisponível");
+    row.tracks=Array.isArray(data.tracks)?data.tracks.slice(0,8):[];
+    row.match=row.tracks.find(t=>norm(t.title)===norm(row.title)&&norm(t.artist||t.channelTitle)===norm(row.artist)&&t.thumbnail)||null;
+   }catch(e){row.tracks=[];}
+  }
+  renderBulk();bulkStatus("Revise as capas e marque as músicas desejadas. Resultados não confirmados ficam desmarcados.");
+ }finally{bulkLock(false);}
+};
+bq("[data-bulk-save]").onclick=async()=>{
+ if(bulkBusy||!auth.currentUser||!bulkPlaylist)return;
+ const chosen=bulkRows.filter(r=>r.check?.checked);if(!chosen.length)return bulkStatus("Selecione pelo menos uma música.");
+ if(!confirm("Adicionar "+chosen.length+" músicas selecionadas? Nenhuma música existente será excluída."))return;
+ bulkLock(true);let added=0,skipped=0;
+ try{
+  const path="playlists/"+bulkPlaylist;
+  const snapshot=await get(ref(db,path));if(!snapshot.exists())throw Error("Playlist não encontrada.");
+  const songs=Object.values(snapshot.val().songs||{});
+  const keys=new Set(songs.map(s=>songKey(s.title,s.artist)));const ids=new Set(songs.map(s=>s.sourceId).filter(Boolean));
+  const changes={};
+  for(const row of chosen){const k=songKey(row.title,row.artist),t=row.match;
+   if(keys.has(k)||(t?.sourceId&&ids.has(t.sourceId))){skipped++;continue;}
+   if(songs.length+added>=100)break;
+   const id=push(ref(db,path+"/songs")).key;
+   changes["songs/"+id]={title:row.title,artist:row.artist,thumbnail:t?.thumbnail||"",source:t?.source||"manual",sourceId:t?.sourceId||"",sourceUrl:t?.youtubeUrl||"",favorite:false,active:true,createdAt:Date.now(),...(row.key?{key:row.key}:{})};
+   keys.add(k);if(t?.sourceId)ids.add(t.sourceId);added++;
+  }
+  if(added)await update(ref(db,path),changes);
+  bulkStatus("Salvas: "+added+"; duplicadas ignoradas: "+skipped+"; não adicionadas por limite: "+(chosen.length-added-skipped)+".");
+  bulkRows=[];
+ }catch(e){bulkStatus("Erro ao salvar: "+e.message);}
+ finally{bulkLock(false);}
+};
